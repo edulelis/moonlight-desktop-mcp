@@ -49,29 +49,14 @@ backup process. Re-pair after a suspected key disclosure.
 
 ## Dependency advisory disposition
 
-The 0.10.0 candidate's locked dependency audit on **2026-10-23** reports one high
-advisory and no moderate advisories. It is not an audit-clean release. After
-`npm run check:updates`, a targeted lock-only refresh updated `ip-address` from
-10.7.2 to 10.7.4 within its existing allowed range. All other dependency
-resolutions and manifest dependency ranges are unchanged.
+The locked 0.10.1 dependency audit on 2026-12-29 reported zero advisories.
+This release updates the runtime dependency resolutions and retains support for
+Node 20. The dated 0.10.0 findings are recorded in the [changelog](../CHANGELOG.md).
 
-| Locked dependency | Advisory | Audit result on 2026-10-23 |
-| --- | --- | --- |
-| `node-forge` 1.4.0 (direct) | [GHSA-86w9-cpqp-85rv](https://github.com/advisories/GHSA-86w9-cpqp-85rv): RSA PKCS#1 v1.5 signature-verification issue | High; `npm audit` reports no fix available. |
-| `ip-address` 10.7.4 (through MCP SDK and `express-rate-limit`) | [GHSA-rxp7-6hxx-x8q5](https://github.com/advisories/GHSA-rxp7-6hxx-x8q5): quadratic-time IPv6 zone-identifier parsing | Moderate finding in the previous 10.7.2 lock; no longer reported by `npm audit --package-lock-only` after the targeted update. |
-
-Current `node-forge` use creates the local self-signed pairing identity and
-reads certificate signature bytes; Apollo signature verification uses Node's
-`crypto.verify`. This usage review does not establish that the application is
-unaffected by the advisory. Updating the transitive `ip-address` resolution
-removes its audit finding; it is not an application exploitability assessment.
-
-Before publishing, rerun `npm audit` against the exact release lockfile and
-recheck patched-version availability. The release workflow rejects critical
-advisories; this existing high finding remains disclosed under that policy.
-A remediation update must first run `npm run check:updates`, preserve a
-reviewable dependency diff, and pass the relevant contract/native checks.
-Do not use an unattended `npm audit fix` to change the candidate.
+Before publishing, rerun the audit against the exact lockfile and review the
+availability of patched versions. The release workflow rejects critical
+advisories. Keep dependency changes reviewable and run the relevant contract
+and native checks before releasing.
 
 ## Capture resource bounds
 

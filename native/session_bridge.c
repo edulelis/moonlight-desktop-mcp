@@ -315,7 +315,13 @@ static bool command(char* line) {
     else if (sscanf(line, "key %d %31s %d", &vk, first, &modifiers) == 3 && vk >= 0 && vk <= UINT16_MAX && modifiers >= 0 && modifiers <= UCHAR_MAX) { int action = strcmp(first, "down") == 0 ? KEY_ACTION_DOWN : strcmp(first, "up") == 0 ? KEY_ACTION_UP : 0; if (action) result = LiSendKeyboardEvent2((short)vk, (char)action, (char)modifiers, SS_KBE_FLAG_NON_NORMALIZED); }
     else if (sscanf(line, "scroll %d", &scroll_amount) == 1 && scroll_amount >= SHRT_MIN && scroll_amount <= SHRT_MAX) result = LiSendHighResScrollEvent((short)scroll_amount);
     else if (strncmp(line, "text ", 5) == 0) result = send_text_hex(line + 5) ? 0 : -1;
-    emit("{\"type\":\"input\",\"result\":%d}\n", result); return true;
+    // Metadata notifications can lag the decoder. Mark the newest decoded
+    // frame when input is queued so the controller can wait past it.
+    mutex_lock(&LatestMutex);
+    uint64_t input_sequence = Video.sequence;
+    mutex_unlock(&LatestMutex);
+    emit("{\"type\":\"input\",\"result\":%d,\"frameSequence\":%llu}\n", result, (unsigned long long)input_sequence);
+    return true;
 }
 
 int main(void) {

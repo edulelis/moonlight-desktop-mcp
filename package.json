@@ -1,6 +1,6 @@
 {
   "name": "moonlight-desktop-mcp",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "private": true,
   "type": "module",
   "description": "Local stdio MCP server for visual control of an Apollo or Sunshine Windows desktop over Moonlight/GameStream",

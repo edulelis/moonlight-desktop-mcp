@@ -793,8 +793,16 @@ server.registerTool("session_type", {
   inputSchema: { session_id: z.string().min(1), text: z.string().min(1).max(4096) },
   annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
 }, safe(({ session_id: sessionId, text: typedText }) => {
-  sessions.send(sessionId, `text ${Buffer.from(typedText, "utf8").toString("hex")}`);
-  return { sessionId, queued: "text", byteLength: Buffer.byteLength(typedText, "utf8") };
+  // The bridge reads 4096-byte lines. Leave room for "text ", hex expansion,
+  // newline, and NUL. Each command must decode as UTF-8 on its own.
+  const bytes = Buffer.from(typedText, "utf8");
+  for (let start = 0; start < bytes.length;) {
+    let end = Math.min(start + 2044, bytes.length);
+    while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
+    sessions.send(sessionId, `text ${bytes.toString("hex", start, end)}`);
+    start = end;
+  }
+  return { sessionId, queued: "text", byteLength: bytes.length };
 }));
 
 server.registerTool("session_key", {
@@ -897,7 +905,7 @@ async function shutdown(reason) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.error(`Moonlight MCP received ${reason}; stopping owned Desktop sessions.`);
-  const results = await Promise.allSettled([server.close(), sessions.stopAll()]);
+  const results = await Promise.allSettled([store.close(), server.close(), sessions.stopAll()]);
   const failed = results.some((result) => result.status === "rejected");
   if (failed) console.error("Moonlight MCP could not complete shutdown.");
   process.exit(failed ? 1 : 0);

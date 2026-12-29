@@ -402,8 +402,10 @@ export class SessionManager extends EventEmitter {
         captureProtocol: null,
         captureRequestId: 0,
         captureInFlight: null,
+        lastCaptureSequence: -1,
         capturePerformance: { captures: 0, pngEncodes: 0, pngCacheHits: 0 },
         inputSequence: -1,
+        inputRevision: 0,
       };
       this.sessions.set(id, session);
 
@@ -515,6 +517,9 @@ export class SessionManager extends EventEmitter {
     session.lastEvent = event.type;
     if (event.type === "connected" && !session.stopping) session.state = "active";
     if (event.type === "capabilities") session.captureProtocol = event.captureProtocol;
+    if (event.type === "input" && Number.isSafeInteger(event.frameSequence) && event.frameSequence >= 0) {
+      session.inputSequence = Math.max(session.inputSequence ?? -1, event.frameSequence);
+    }
     if (event.type === "frame") {
       session.frameSequence = event.sequence;
       session.width = event.width;
@@ -604,20 +609,24 @@ export class SessionManager extends EventEmitter {
     return previous;
   }
 
-  async requestFrame(session, maxAgeMs) {
+  async requestFrame(session, maxAgeMs, inputRevision) {
     if (session.captureProtocol !== 1) {
       throw new Error("The native bridge does not support on-demand capture. Rebuild it with npm run build:native.");
     }
     if (!session.frameCapturedAt || Date.now() - Date.parse(session.frameCapturedAt) > maxAgeMs || session.frameSequence <= (session.inputSequence ?? -1)) {
-      const previousSequence = Math.max(session.frameSequence, session.inputSequence ?? -1);
-      const waiting = this.waitFor(session, (next) => (next.type === "frame" && next.sequence > previousSequence) || TERMINAL_EVENTS.includes(next.type), 4_000);
+      const previousSequence = session.frameSequence;
+      const waiting = this.waitFor(session, (next) =>
+        (next.type === "frame" && next.sequence > Math.max(previousSequence, session.inputSequence ?? -1)) || TERMINAL_EVENTS.includes(next.type), 4_000);
       // IDR is recovery for a stalled decoder, not the normal screenshot path.
       try {
         if (!session.frameCapturedAt || Date.now() - Date.parse(session.frameCapturedAt) > maxAgeMs) this.send(session.id, "frame");
       } catch (error) { waiting.cancel?.(); throw error; }
       const event = await waiting;
       if (event.type !== "frame") throw new Error("No fresh video frame is available from the Moonlight session.");
+      if (event.sequence <= (session.inputSequence ?? -1)) return null;
     }
+    if ((session.inputRevision ?? 0) !== inputRevision) return null;
+    const inputSequence = session.inputSequence ?? -1;
     const requestId = ++session.captureRequestId;
     const requestedAt = Date.now();
     const waiting = this.waitFor(session, (event) =>
@@ -631,7 +640,18 @@ export class SessionManager extends EventEmitter {
     // Counting the full request round trip gives a conservative age bound;
     // delayed replies must never make old pixels appear newly captured.
     const frameCapturedAt = requestedAt - reply.ageMs;
-    if (!Number.isSafeInteger(reply.sequence) || reply.sequence < 1 || !Number.isFinite(reply.ageMs) || reply.ageMs < 0 || Date.now() - frameCapturedAt > maxAgeMs || reply.sequence <= (session.inputSequence ?? -1)) {
+    if (!Number.isSafeInteger(reply.sequence) || reply.sequence < 1 || !Number.isFinite(reply.ageMs) || reply.ageMs < 0 || Date.now() - frameCapturedAt > maxAgeMs) {
+      throw new Error("The native bridge returned a stale or invalid capture.");
+    }
+    // A capture can acknowledge a frame newer than the last throttled
+    // frame notification. Input must invalidate that frame too.
+    session.lastCaptureSequence = Math.max(session.lastCaptureSequence ?? -1, reply.sequence);
+    if ((session.inputRevision ?? 0) !== inputRevision) {
+      session.inputSequence = Math.max(session.inputSequence ?? -1, reply.sequence);
+      return null;
+    }
+    if (reply.sequence <= (session.inputSequence ?? -1)) {
+      if ((session.inputSequence ?? -1) > inputSequence) return null;
       throw new Error("The native bridge returned a stale or invalid capture.");
     }
     const readStarted = performance.now();
@@ -649,28 +669,36 @@ export class SessionManager extends EventEmitter {
 
   async captureSnapshot(sessionId, maxAgeMs = 500) {
     const session = this.find(sessionId);
-    if (session.state !== "active") throw new Error(`Session '${sessionId}' is not active (${session.state}).`);
     if (!Number.isFinite(maxAgeMs) || maxAgeMs < 1) throw new Error("maxAgeMs must be a positive number.");
     const usable = (snapshot) => snapshot && snapshot.frameSequence > (session.inputSequence ?? -1) && Date.now() - Date.parse(snapshot.frameCapturedAt) <= maxAgeMs;
-    const latest = session.snapshots.get(session.latestSnapshotId);
-    if (usable(latest) && latest.frameSequence === session.frameSequence) return latest;
-    if (session.captureInFlight) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (session.state !== "active") throw new Error(`Session '${sessionId}' is not active (${session.state}).`);
+      const latest = session.snapshots.get(session.latestSnapshotId);
+      if (usable(latest) && latest.frameSequence === session.frameSequence) return latest;
+
+      if (!session.captureInFlight) {
+        const started = performance.now();
+        const inputRevision = session.inputRevision ?? 0;
+        session.capturePerformance ??= { captures: 0, pngEncodes: 0, pngCacheHits: 0 };
+        session.captureInFlight = (async () => {
+          try {
+            const frame = await this.requestFrame(session, maxAgeMs, inputRevision);
+            if (session.state !== "active") throw new Error(`Session '${sessionId}' ended during capture.`);
+            if (!frame || (session.inputRevision ?? 0) !== inputRevision) return null;
+            const snapshot = this.rememberSnapshot(session, frame.rgb, frame);
+            session.capturePerformance.captures++;
+            session.capturePerformance.captureMs = performance.now() - started;
+            return snapshot;
+          } finally {
+            session.captureInFlight = null;
+          }
+        })();
+      }
+
       const snapshot = await session.captureInFlight;
       if (usable(snapshot)) return snapshot;
-      return this.captureSnapshot(sessionId, maxAgeMs);
     }
-    const started = performance.now();
-    session.capturePerformance ??= { captures: 0, pngEncodes: 0, pngCacheHits: 0 };
-    session.captureInFlight = (async () => {
-      const frame = await this.requestFrame(session, maxAgeMs);
-      if (session.state !== "active") throw new Error(`Session '${sessionId}' ended during capture.`);
-      const snapshot = this.rememberSnapshot(session, frame.rgb, frame);
-      session.capturePerformance.captures++;
-      session.capturePerformance.captureMs = performance.now() - started;
-      return snapshot;
-    })();
-    try { return await session.captureInFlight; }
-    finally { session.captureInFlight = null; }
+    throw new Error("No fresh video frame is available after the latest input.");
   }
 
   async snapshotPng(sessionId, snapshotId) {
@@ -822,7 +850,10 @@ export class SessionManager extends EventEmitter {
   send(sessionId, command) {
     const session = this.find(sessionId);
     if (session.state !== "active" || !session.child?.stdin.writable) throw new Error(`Session '${sessionId}' is not accepting input.`);
-    if (/^(mouse|button|key|scroll|text)\s/.test(command)) session.inputSequence = session.frameSequence;
+    if (/^(mouse|button|key|scroll|text)\s/.test(command)) {
+      session.inputSequence = Math.max(session.inputSequence ?? -1, session.frameSequence, session.lastCaptureSequence ?? -1);
+      session.inputRevision = (session.inputRevision ?? 0) + 1;
+    }
     session.child.stdin.write(`${command}\n`);
     return sessionView(session);
   }
@@ -865,11 +896,6 @@ export class SessionManager extends EventEmitter {
       }
     }
 
-    // /cancel is host-wide. Apollo can already quit the app on disconnect, and
-    // a redundant cancel can restart its display restoration after cleanup.
-    if (session.launchAttempted) {
-      session.hostRelease = await this.verifyHostRelease(session.profile);
-    }
     await session.captureInFlight?.catch(() => {});
     if (session.directory) {
       try {
@@ -884,6 +910,12 @@ export class SessionManager extends EventEmitter {
     session.snapshotBytes = 0;
     session.latestSnapshotId = null;
     session.encodedFrame = null;
+    // Explicit stops report authenticated host release. After stdio shutdown
+    // there is no caller to receive that result, and its deadline must not
+    // delay the exit once the owned transport and scratch files are gone.
+    if (session.launchAttempted && !this.shuttingDown) {
+      session.hostRelease = await this.verifyHostRelease(session.profile);
+    }
     session.state = "ended";
     session.lastEvent = session.unexpectedStopReason ? `ended_after_${session.unexpectedStopReason}` : "stopped";
 

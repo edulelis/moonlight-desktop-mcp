@@ -113,12 +113,12 @@ script and the checked-out revision.
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL \
-  https://raw.githubusercontent.com/edulelis/moonlight-desktop-mcp/v0.10.0/install.sh \
-  | MOONLIGHT_MCP_REF=v0.10.0 bash
+  https://raw.githubusercontent.com/edulelis/moonlight-desktop-mcp/v0.10.1/install.sh \
+  | MOONLIGHT_MCP_REF=v0.10.1 bash
 ```
 
 ```powershell
-$env:MOONLIGHT_MCP_REF = "v0.10.0"; irm https://raw.githubusercontent.com/edulelis/moonlight-desktop-mcp/v0.10.0/install.ps1 | iex
+$env:MOONLIGHT_MCP_REF = "v0.10.1"; irm https://raw.githubusercontent.com/edulelis/moonlight-desktop-mcp/v0.10.1/install.ps1 | iex
 ```
 
 `MOONLIGHT_MCP_INSTALL_DIR` selects a different managed application location.

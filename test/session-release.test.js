@@ -344,6 +344,25 @@ test("stopping removes only owned scratch and retains a status without captured 
   assert.equal(bridge.session.encodedFrame, null);
 });
 
+test("shutdown releases owned scratch without waiting for an unneeded host probe", async (t) => {
+  let probes = 0;
+  const manager = await fixture(t, {
+    readHostStatus: async () => { probes++; return busy; },
+  });
+  const bridge = activeBridge(manager);
+  const directory = await fs.mkdtemp(path.join(manager.rootDirectory, "shutdown-"));
+  bridge.session.directory = directory;
+  await fs.writeFile(path.join(directory, "latest.ppm"), "fake frame");
+
+  const shutdown = manager.stopAll();
+  await bridge.stopRequested;
+  bridge.exit();
+  const [result] = await shutdown;
+  assert.equal(result.state, "ended");
+  assert.equal(probes, 0);
+  await assert.rejects(fs.access(directory), { code: "ENOENT" });
+});
+
 function fakeServerInfo(t, respond) {
   t.mock.method(https, "request", (options, onResponse) => {
     assert.match(options.path, /^\/serverinfo\?/);

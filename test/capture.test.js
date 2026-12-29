@@ -272,6 +272,52 @@ test("capture after input waits for a newer frame rather than reusing pre-input 
   assert.equal(f.captures().length, 2);
 });
 
+test("input supersedes a capture whose pixel read is still in flight", async (t) => {
+  const f = await fakeDesktop(t);
+  const readFile = fs.readFile.bind(fs);
+  let releaseRead;
+  const held = new Promise((resolve) => { releaseRead = resolve; });
+  let readEntered;
+  const reading = new Promise((resolve) => { readEntered = resolve; });
+  t.mock.method(fs, "readFile", async (...args) => {
+    readEntered();
+    await held;
+    return readFile(...args);
+  });
+  f.setCaptureHandler((requestId) => f.ack(requestId, {
+    sequence: requestId === 1 ? 8 : f.session.frameSequence,
+  }));
+
+  const initial = f.manager.captureSnapshot(f.session.id, 2_000);
+  await reading;
+  f.manager.send(f.session.id, "key 65 down");
+  assert.equal(f.session.inputSequence, 8);
+  const afterInput = f.manager.captureSnapshot(f.session.id, 2_000);
+  f.frame(8);
+  releaseRead();
+  await new Promise(setImmediate);
+  assert.deepEqual(f.captures(), ["capture 1"]);
+  f.frame(9);
+
+  const [initialResult, afterInputResult] = await Promise.all([initial, afterInput]);
+  assert.equal(initialResult.frameSequence, 9);
+  assert.equal(afterInputResult.frameSequence, 9);
+  assert.deepEqual(f.captures(), ["capture 1", "capture 2"]);
+});
+
+test("capture waits past the native input watermark when frame metadata lags", async (t) => {
+  const f = await fakeDesktop(t);
+  await f.manager.captureSnapshot(f.session.id);
+  f.manager.send(f.session.id, "key 65 down");
+  const afterInput = f.manager.captureSnapshot(f.session.id);
+  f.emit({ type: "input", result: 0, frameSequence: 9 });
+  f.frame(8);
+  await new Promise(setImmediate);
+  assert.equal(f.captures().length, 1);
+  f.frame(10);
+  assert.equal((await afterInput).frameSequence, 10);
+});
+
 test("snapshot retention bounds both frame count and RGB byte storage", async (t) => {
   const f = await fakeDesktop(t);
   for (let sequence = 1; sequence <= 13; sequence++) {

@@ -1,17 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.10.1 — 2026-12-29
 
 - Check authenticated host availability before launching or retrying a stream.
   `session_stop` disconnects the owned transport without a host-wide cancel
   and reports `released`, `busy`, or `unverified` in `hostRelease.status`.
 - Close owned streams when the stdio client disconnects. Release temporary
   capture files after the native bridge exits.
+- Save paired profiles atomically and finish admitted writes during shutdown.
+- Preserve long Unicode input and prevent in-flight captures from reusing
+  video frames decoded before input.
 - Verify that the native bridge loads during installation and strict doctor
   checks, without connecting to a host.
 - Run the npm update check through the Windows command interpreter and
   distinguish failed checks from checks that found no updates.
-- Refresh runtime dependencies to resolve the reported npm advisories.
+- Refresh runtime dependencies to resolve the reported npm advisories while
+  preserving Node 20 compatibility.
 
 ## 0.10.0 — 2026-10-23
 
