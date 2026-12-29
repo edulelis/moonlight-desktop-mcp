@@ -260,6 +260,90 @@ test("stop during launch drains the late response and cannot resurrect a transpo
   assert.deepEqual(manager.list(), []);
 });
 
+test("shutdown rejects a start whose preparation outlasts shutdown", async (t) => {
+  const probeEntered = deferred();
+  const probe = deferred();
+  let launches = 0;
+  const manager = await fixture(t, {
+    readHostStatus: async () => {
+      probeEntered.resolve();
+      return probe.promise;
+    },
+    launchRemoteApp: async () => { launches++; },
+  });
+
+  const startup = manager.start(profile);
+  const rejected = assert.rejects(startup, /shutting down/);
+  await probeEntered.promise;
+  assert.deepEqual(await manager.stopAll(), []);
+  probe.resolve(free);
+  await rejected;
+  await assert.rejects(manager.start(profile), /shutting down/);
+  assert.equal(launches, 0);
+  assert.deepEqual(await fs.readdir(manager.rootDirectory), []);
+});
+
+test("stop during baseline cannot return an ended session as a successful start", async (t) => {
+  const rootDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "moonlight-baseline-stop-"));
+  t.after(() => fs.rm(rootDirectory, { recursive: true, force: true }));
+  const manager = new SessionManager({
+    rootDirectory,
+    bridgePath: fileURLToPath(import.meta.url),
+    readServerInfo: async () => free,
+    readHostStatus: async () => free,
+    launchRemoteApp: async () => ({ rtspSessionUrl: "rtsp://host.invalid" }),
+  });
+  const baselineEntered = deferred();
+  const baseline = deferred();
+  t.mock.method(manager, "startBridge", async (session) => {
+    manager.handleBridgeEvent(session, { type: "connected" });
+  });
+  t.mock.method(manager, "waitForVisualBaseline", () => {
+    baselineEntered.resolve();
+    return baseline.promise;
+  });
+  const startup = manager.start(profile);
+  const rejected = assert.rejects(startup, /ended while preparing/);
+  await baselineEntered.promise;
+  const [{ sessionId }] = manager.list();
+  await manager.stop(sessionId);
+  baseline.resolve();
+  await rejected;
+  assert.deepEqual(manager.list(), []);
+});
+
+test("stopping removes only owned scratch and retains a status without captured pixels", async (t) => {
+  const manager = await fixture(t);
+  const bridge = activeBridge(manager);
+  const directory = await fs.mkdtemp(path.join(manager.rootDirectory, "owned-"));
+  const latest = path.join(directory, "latest.ppm");
+  const neighbor = path.join(manager.rootDirectory, "other-session.ppm");
+  await fs.writeFile(latest, "fake frame");
+  await fs.writeFile(neighbor, "separate session");
+  const pixels = Buffer.from("fake pixels");
+  Object.assign(bridge.session, {
+    directory,
+    framePath: latest,
+    snapshots: new Map([["snapshot", { pixels }]]),
+    templates: new Map([["template", { pixels }]]),
+    encodedFrame: { pixels },
+  });
+
+  const stopping = manager.stop("owned", { keepRecord: true });
+  await bridge.stopRequested;
+  assert.equal(await fs.readFile(latest, "utf8"), "fake frame");
+  bridge.exit();
+  const result = await stopping;
+  await assert.rejects(fs.access(directory), { code: "ENOENT" });
+  assert.equal(await fs.readFile(neighbor, "utf8"), "separate session");
+  assert.deepEqual(manager.status("owned"), result);
+  assert.deepEqual(await manager.stop("owned"), result);
+  assert.throws(() => manager.getSnapshot("owned", "snapshot"), /No active session/);
+  assert.equal(bridge.session.snapshots.size, 0);
+  assert.equal(bridge.session.templates.size, 0);
+  assert.equal(bridge.session.encodedFrame, null);
+});
+
 function fakeServerInfo(t, respond) {
   t.mock.method(https, "request", (options, onResponse) => {
     assert.match(options.path, /^\/serverinfo\?/);

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import packageInfo from "../package.json" with { type: "json" };
@@ -22,12 +22,18 @@ function gitValue(args) {
 }
 
 function dependencyUpdates() {
-  const npm = process.platform === "win32" ? "npm.cmd" : "npm";
-  const result = run(npm, ["outdated", "--json", "--depth=0"]);
+  const result = process.platform === "win32"
+    ? run(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", "npm.cmd outdated --json --depth=0"])
+    : run("npm", ["outdated", "--json", "--depth=0"]);
   if (!result.available) return { checked: false, reason: "npm is unavailable." };
-  if (result.status !== 0 && result.status !== 1) return { checked: false, reason: result.stderr || "npm could not query dependency updates." };
+  if (result.status !== 0 && result.status !== 1) return { checked: false, reason: "npm outdated did not complete successfully." };
   try {
-    return { checked: true, updates: result.stdout ? JSON.parse(result.stdout) : {} };
+    const updates = JSON.parse(result.stdout);
+    if (!updates || typeof updates !== "object" || Array.isArray(updates) ||
+        updates.error?.code || (result.status === 1 && !Object.keys(updates).length)) {
+      return { checked: false, reason: "npm could not query dependency updates." };
+    }
+    return { checked: true, updates };
   } catch {
     return { checked: false, reason: "npm returned an unreadable update response." };
   }
@@ -73,8 +79,12 @@ if (process.argv.includes("--json")) {
     if (remoteRequested) console.log(source.remoteHead ? `Origin HEAD: ${source.remoteHead}` : `Origin: ${source.remoteCheckError ?? "not configured"}`);
     else console.log("Source remote: not queried (rerun with --remote for a read-only comparison).");
   }
-  const updates = report.dependencyUpdates.checked ? Object.keys(report.dependencyUpdates.updates) : [];
-  console.log(updates.length ? `Dependency updates: ${updates.join(", ")}` : "Dependency updates: none reported.");
+  if (report.dependencyUpdates.checked) {
+    const updates = Object.keys(report.dependencyUpdates.updates);
+    console.log(updates.length ? `Dependency updates: ${updates.join(", ")}` : "Dependency updates: none reported.");
+  } else {
+    console.log(`Dependency updates: check failed. ${report.dependencyUpdates.reason}`);
+  }
   console.log("Normal installation update: rerun the one-command installer in docs/INSTALL.md.");
   console.log("Source checkout update: follow docs/DEVELOPMENT.md#update-a-source-checkout.");
 }

@@ -21,8 +21,10 @@ remote desktop.
   ACL. Keep `MOONLIGHT_MCP_DATA_DIR` private to the user running the MCP.
 - Per-session input keys are generated in memory, passed to the bridge via
   stdin, zeroed after launch, and never returned by a tool.
-- Decoded frames are local temporary session files; OCR models cache locally.
-  Neither is uploaded by this MCP.
+- Decoded frames are stored in local temporary session files. The MCP
+  removes the session scratch directory after the native transport exits
+  and reports `scratchCleanup: "failed"` if it cannot remove the files.
+  OCR models remain in the local cache. Both stay on the controller.
 
 Do not paste profile files, client keys, screenshots containing sensitive data,
 or Apollo browser credentials into chat or issue trackers.

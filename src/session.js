@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 const deflate = promisify(zlib.deflate);
 const TERMINAL_EVENTS = ["stage_failed", "connection_error", "bridge_error", "terminated", "exit", "stopping"];
 const MAX_SNAPSHOT_BYTES = 96 * 1024 * 1024;
+const MAX_ENDED_SESSIONS = 16;
 
 import { getServerInfo } from "./host.js";
 import { getAuthenticatedHostStatus, launchApp } from "./pairing.js";
@@ -70,13 +71,8 @@ export function isDesktopSession(session) {
   return session.appId === DESKTOP_APP_ID;
 }
 
-export function transportSessionView(session) {
-  const view = sessionView(session);
-  return {
-    sessionId: view.sessionId,
-    state: view.state,
-    channel: view.channel,
-  };
+export function transportSessionView({ sessionId, state, channel }) {
+  return { sessionId, state, channel };
 }
 
 export function desktopChannelNextAction({
@@ -128,6 +124,7 @@ export function sessionView(session) {
     frameCapturedAt: session.frameCapturedAt,
     lastEvent: session.lastEvent,
     hostRelease: session.hostRelease,
+    scratchCleanup: session.scratchCleanup,
     visualBaselineStable: session.visualBaselineStable,
     capturePerformance: session.capturePerformance ? { ...session.capturePerformance } : undefined,
   };
@@ -323,7 +320,9 @@ export class SessionManager extends EventEmitter {
     this.launchRemoteApp = launchRemoteApp;
     this.releaseTimeoutMs = releaseTimeoutMs;
     this.sessions = new Map();
+    this.endedSessions = new Map();
     this.startReservation = null;
+    this.shuttingDown = false;
   }
 
   find(sessionId) {
@@ -333,11 +332,15 @@ export class SessionManager extends EventEmitter {
   }
 
   status(sessionId) {
-    return sessionView(this.find(sessionId));
+    return this.endedSessions.get(sessionId) ?? sessionView(this.find(sessionId));
   }
 
   list() {
-    return [...this.sessions.values()].map((session) => sessionView(session));
+    return [...this.endedSessions.values(), ...[...this.sessions.values()].map(sessionView)];
+  }
+
+  assertAcceptingStarts() {
+    if (this.shuttingDown) throw new Error("The Moonlight MCP is shutting down.");
   }
 
   hasStartReservation() {
@@ -345,6 +348,7 @@ export class SessionManager extends EventEmitter {
   }
 
   async start(profile, { appId = DESKTOP_APP_ID, appName = "Desktop", width = DESKTOP_STREAM_PROFILES[DEFAULT_DESKTOP_STREAM_PROFILE].width, height = DESKTOP_STREAM_PROFILES[DEFAULT_DESKTOP_STREAM_PROFILE].height, fps = DESKTOP_STREAM_PROFILES[DEFAULT_DESKTOP_STREAM_PROFILE].fps, bitrate = DESKTOP_STREAM_PROFILES[DEFAULT_DESKTOP_STREAM_PROFILE].bitrate } = {}) {
+    this.assertAcceptingStarts();
     const occupiedSession = [...this.sessions.values()].find((session) =>
       ["launching", "starting", "active", "stopping"].includes(session.state));
     if (occupiedSession) {
@@ -359,12 +363,10 @@ export class SessionManager extends EventEmitter {
       await fs.access(this.bridgePath);
       const serverInfo = await this.readServerInfo(profile.host);
       await this.assertHostFree(profile);
+      this.assertAcceptingStarts();
 
       const id = randomBytes(12).toString("hex");
-      const directory = path.join(this.rootDirectory, id);
-      const framePath = path.join(directory, "latest.ppm");
-      await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-      await fs.chmod(directory, 0o700);
+      const framePath = path.join(this.rootDirectory, id, "latest.ppm");
 
       const inputKey = randomBytes(16);
       const inputIv = Buffer.alloc(16);
@@ -379,7 +381,7 @@ export class SessionManager extends EventEmitter {
         height,
         fps,
         bitrate,
-        directory,
+        directory: null,
         framePath,
         state: "launching",
         frameSequence: 0,
@@ -419,6 +421,9 @@ export class SessionManager extends EventEmitter {
         // attempt to establish two consecutive quiet frames before returning;
         // continuously animated Desktops remain usable and are marked as such.
         await this.waitForVisualBaseline(session);
+        if (session.stopping || session.state !== "active") {
+          throw new Error("Moonlight transport ended while preparing the Desktop.");
+        }
         return sessionView(session);
       } catch (error) {
         await this.stop(id, { keepRecord: true }).catch(() => {});
@@ -442,6 +447,14 @@ export class SessionManager extends EventEmitter {
   }
 
   async launchWhenFree(session, options) {
+    // Register the session before creating scratch or launching remotely, so
+    // shutdown can wait for this work and remove only a directory we created.
+    await fs.mkdir(this.rootDirectory, { recursive: true, mode: 0o700 });
+    const directory = path.dirname(session.framePath);
+    await fs.mkdir(directory, { mode: 0o700 });
+    session.directory = directory;
+    await fs.chmod(directory, 0o700);
+
     for (let attempt = 0; ; attempt++) {
       if (attempt > 0 && !session.stopping) await this.assertHostFree(session.profile);
       if (session.stopping) throw new Error("Moonlight transport stopped before launch.");
@@ -478,7 +491,7 @@ export class SessionManager extends EventEmitter {
     child.on("exit", (code, signal) => this.handleBridgeEvent(session, { type: "exit", code, signal }));
 
     const config = {
-      host: serverInfo.hostname ? profileAddress(session.profile.host.address) : profileAddress(session.profile.host.address),
+      host: session.profile.host.address,
       app_version: serverInfo.appVersion,
       gfe_version: serverInfo.gfeVersion,
       rtsp_url: rtspSessionUrl,
@@ -496,6 +509,7 @@ export class SessionManager extends EventEmitter {
   }
 
   handleBridgeEvent(session, event) {
+    if (session.state === "ended") return;
     const wasActive = session.state === "active";
     session.lastNativeEvent = event;
     session.lastEvent = event.type;
@@ -521,10 +535,11 @@ export class SessionManager extends EventEmitter {
 
   cleanupUnexpected(session, reason) {
     if (session.unexpectedCleanupPromise) return session.unexpectedCleanupPromise;
+    session.unexpectedStopReason = reason;
     session.unexpectedCleanupPromise = this.stop(session.id, { keepRecord: true })
-      .catch(() => {})
-      .then(() => {
-        session.lastEvent = `ended_after_${reason}`;
+      .then((status) => this.emit("event", status))
+      .catch(() => {
+        session.lastEvent = `cleanup_failed_after_${reason}`;
         this.emit("event", sessionView(session));
       });
     return session.unexpectedCleanupPromise;
@@ -813,6 +828,8 @@ export class SessionManager extends EventEmitter {
   }
 
   async stop(sessionId, { keepRecord = false } = {}) {
+    const ended = this.endedSessions.get(sessionId);
+    if (ended) return ended;
     const session = this.find(sessionId);
     if (session.stopPromise) return session.stopPromise;
     session.stopPromise = this.stopSession(session, { keepRecord });
@@ -824,8 +841,8 @@ export class SessionManager extends EventEmitter {
   }
 
   async stopAll() {
-    const running = [...this.sessions.values()].filter((session) => session.state !== "ended");
-    return Promise.all(running.map((session) => this.stop(session.id, { keepRecord: true })));
+    this.shuttingDown = true;
+    return Promise.all([...this.sessions.keys()].map((id) => this.stop(id, { keepRecord: true })));
   }
 
   async stopSession(session, { keepRecord }) {
@@ -853,10 +870,32 @@ export class SessionManager extends EventEmitter {
     if (session.launchAttempted) {
       session.hostRelease = await this.verifyHostRelease(session.profile);
     }
-    session.state = "ended";
+    await session.captureInFlight?.catch(() => {});
+    if (session.directory) {
+      try {
+        await fs.rm(session.directory, { recursive: true, force: true, maxRetries: 2 });
+      } catch {
+        session.scratchCleanup = "failed";
+      }
+    }
+    session.snapshots?.clear();
+    session.templates?.clear();
+    session.snapshotOrder = [];
+    session.snapshotBytes = 0;
+    session.latestSnapshotId = null;
     session.encodedFrame = null;
-    if (!keepRecord) this.sessions.delete(session.id);
-    return sessionView(session);
+    session.state = "ended";
+    session.lastEvent = session.unexpectedStopReason ? `ended_after_${session.unexpectedStopReason}` : "stopped";
+
+    const status = sessionView(session);
+    this.sessions.delete(session.id);
+    if (keepRecord) {
+      this.endedSessions.set(session.id, status);
+      if (this.endedSessions.size > MAX_ENDED_SESSIONS) {
+        this.endedSessions.delete(this.endedSessions.keys().next().value);
+      }
+    }
+    return status;
   }
 
   async verifyHostRelease(profile) {
@@ -879,9 +918,4 @@ export class SessionManager extends EventEmitter {
     }
     return lastStatus ? { status: "busy", currentGame: lastStatus.currentGame } : { status: "unverified" };
   }
-}
-
-function profileAddress(address) {
-  // moonlight-common-c accepts a literal IPv6 address without URL brackets.
-  return address;
 }

@@ -307,7 +307,7 @@ static bool command(char* line) {
         else capture_frame(request_id);
         return true;
     }
-    if (strcmp(line, "stop") == 0) { LiStopConnection(); event("stopped", NULL); return false; }
+    if (strcmp(line, "stop") == 0) return false;
     if (strcmp(line, "frame") == 0) { LiRequestIdrFrame(); event("frame_requested", NULL); return true; }
     if (strcmp(line, "status") == 0) { uint32_t rtt = 0, variance = 0; if (LiGetEstimatedRttInfo(&rtt, &variance)) emit("{\"type\":\"status\",\"rttMs\":%u,\"rttVarianceMs\":%u}\n", rtt, variance); else emit("{\"type\":\"status\"}\n"); return true; }
     if (sscanf(line, "mouse %d %d %d %d", &x, &y, &width, &height) == 4 && x >= 0 && y >= 0 && width > 0 && height > 0 && x <= SHRT_MAX && y <= SHRT_MAX && width <= SHRT_MAX && height <= SHRT_MAX) result = LiSendMousePositionEvent((short)x, (short)y, (short)width, (short)height);
@@ -335,6 +335,17 @@ int main(void) {
     emit("{\"type\":\"capabilities\",\"captureProtocol\":1,\"captureMode\":\"on_demand\"}\n");
     int start_result = LiStartConnection(&server, &stream, &connection_callbacks, &video_callbacks, &audio_callbacks, NULL, 0, NULL, 0);
     if (start_result != 0) { emit("{\"type\":\"connection_error\",\"errorCode\":%d}\n", start_result); video_cleanup(); return 1; }
-    char line[LINE_SIZE]; while (fgets(line, sizeof(line), stdin) != NULL) { line[strcspn(line, "\r\n")] = '\0'; if (!command(line)) break; }
-    LiStopConnection(); video_cleanup(); return 0;
+    bool stop_requested = false;
+    char line[LINE_SIZE];
+    while (fgets(line, sizeof(line), stdin) != NULL) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!command(line)) {
+            stop_requested = true;
+            break;
+        }
+    }
+    LiStopConnection();
+    video_cleanup();
+    if (stop_requested) event("stopped", NULL);
+    return 0;
 }

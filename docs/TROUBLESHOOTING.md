@@ -2,13 +2,14 @@
 
 ## Start with local readiness
 
-Call `runtime_status` from the MCP client. It reports the installed version and
-whether `nativeBridgeReady` is `true` without contacting the Windows host.
-`npm run doctor -- --json` is the equivalent check only for an intentional
-source checkout.
+Call `runtime_status` from the MCP client. It reports the installed version
+without contacting the Windows host. Its `nativeBridge.ready` field tells you
+whether the bridge file exists. In a source checkout, `npm run doctor -- --json`
+reports this check as `nativeBridgeReady`. Run `npm run doctor -- --strict`
+to check that the executable loads and rejects empty input without contacting
+a host. If startup fails, check executable permissions and required libraries.
 
-`nativeBridgeReady` must be `true` before `session_start` can work. For a
-normal managed installation, rerun the one-command installer from
+If the bridge is missing from a managed installation, rerun the installer from
 [Install and update](INSTALL.md); it restores prerequisites and rebuilds the
 bridge. For an intentional source checkout, run the build steps in
 [Develop from source](DEVELOPMENT.md#clone-and-build).
@@ -40,11 +41,22 @@ toggles in its user action. A usual computer-use identity needs List Apps, View
 Streams, Launch Apps, Mouse Input, and Keyboard Input; file transfer is not
 required.
 
-## “Streaming channel is already in use”
+## The host is busy or still releasing an app
 
-Another GameStream client owns the channel. Close that client’s session or ask
-its owner to do so, then retry. Do not call a cancellation endpoint to take it
-over; this MCP intentionally refuses that behavior.
+A launch can be blocked while an app is closing, while a previous app remains
+open, or while another client is streaming. Wait for the host to become free
+before retrying. Public `host_status` can report a free channel during a stream.
+A new launch checks the host with the paired identity.
+
+After `session_stop`, `state: "ended"` describes the local transport. Inspect
+`hostRelease.status` for the host result.
+
+- `released` means the host reported it was free at the time of the check.
+- `busy` does not identify the owner. Only use **Quit Session** in your regular
+  Moonlight client if you recognize your own session and intend to end it.
+  Otherwise, leave it alone.
+- `unverified` means the MCP could not confirm release. Check connectivity and
+  pairing before retrying. Never force a host-wide cancellation.
 
 ## Native build fails
 

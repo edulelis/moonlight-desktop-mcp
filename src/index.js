@@ -37,20 +37,20 @@ function errorResult(error) {
   };
 }
 
+let shuttingDown = false;
+
+function requireRunning() {
+  if (shuttingDown) throw new Error("Moonlight MCP is shutting down.");
+}
+
 function safe(handler) {
-  return async (args) => {
-    try {
-      return json(await handler(args));
-    } catch (error) {
-      console.error(error);
-      return errorResult(error);
-    }
-  };
+  return safeResult(async (args) => json(await handler(args)));
 }
 
 function safeResult(handler) {
   return async (args) => {
     try {
+      requireRunning();
       return await handler(args);
     } catch (error) {
       console.error(error);
@@ -92,6 +92,7 @@ const WAKE_PROBE_TIMEOUT_MS = 2_500;
 const DEFAULT_WAKE_TIMEOUT_MS = 60_000;
 
 async function ensureHostReachable(profile, { wakeIfOffline = true, wakeTimeoutMs = DEFAULT_WAKE_TIMEOUT_MS } = {}) {
+  requireRunning();
   try {
     await getServerInfo(profile.host, WAKE_PROBE_TIMEOUT_MS);
     return { wakeOnLan: { attempted: false, ...wakeOnLanSummary(profile.wakeOnLan) } };
@@ -101,11 +102,13 @@ async function ensureHostReachable(profile, { wakeIfOffline = true, wakeTimeoutM
       throw new Error(`Apollo at ${profile.host.address}:${profile.host.port} did not respond. Wake-on-LAN is not configured for this profile; call profile_wol_configure with the host MAC address and broadcast address, or wake the PC another way. Original probe error: ${initialError.message}`);
     }
 
+    requireRunning();
     const wake = await sendWakeOnLan(profile.wakeOnLan);
     const deadline = Date.now() + wakeTimeoutMs;
     let lastError = initialError;
     while (Date.now() < deadline) {
       await sleep(1_000);
+      requireRunning();
       try {
         await getServerInfo(profile.host, WAKE_PROBE_TIMEOUT_MS);
         return { wakeOnLan: { attempted: true, ...wakeOnLanSummary(wake) } };
@@ -123,7 +126,7 @@ const server = new McpServer({
 }, {
   instructions: [
     "This local stdio MCP is the dedicated headless Moonlight remote-desktop channel. Its screenshots and input operate the paired remote Desktop on Windows, not the invoker's local OS. Start every remote Desktop task with desktop_channel_status and follow its nextAction; do not fall back to generic GUI computer use, which would operate a local controller window.",
-    "If there is no paired target, check the intended Apollo or Sunshine host with host_status, call pairing_begin, let the user enter its one-time PIN at the returned Apollo Web UI URL, then call pairing_status. For an existing target, use the profileId returned by desktop_channel_status or profiles_list. Next call session_preflight with mode computer_use, then session_start to open Apollo's Desktop. Configure Wake-on-LAN with profile_wol_configure only from user-supplied network values; preflight and start can then wake an offline host.",
+    "If there is no paired target, check the intended Apollo or Sunshine host with host_status, call pairing_begin, let the user enter its one-time PIN at the returned Apollo Web UI URL, then call pairing_status. For an existing target, select a profile with desktop_channel_status or profiles_list. Pass pairedTargets[].profileId from desktop_channel_status or profiles[].id from profiles_list as profile_id. Next call session_preflight with mode computer_use, then session_start to open Apollo's Desktop. Configure Wake-on-LAN with profile_wol_configure only from user-supplied network values. Preflight and start can then wake an offline host.",
     "After session_start, call screen_capture before coordinate input and use that current frame's coordinate space. Prefer visible reasoning, OCR, or template locations over guesses; verify every meaningful action with a fresh capture or visual wait, and call session_stop when finished. A live session with a current frame is the source of truth for the target and for visible app, installer, account, or license state. session_start never takes over an existing stream. Use provider_app_start only when the user explicitly requests an Apollo-registered provider app.",
     "Pairing returns a one-time PIN and Apollo Web UI URL; never expose local profile keys. Stop and let the user complete account sign-in, credential or one-time-code entry, license activation, and terms or EULA acceptance.",
   ].join(" "),
@@ -194,7 +197,7 @@ server.registerTool("desktop_channel_status", {
 
 server.registerTool("host_status", {
   title: "Check an Apollo host",
-  description: "Read the public GameStream serverinfo response. This never launches an app, pairs, or sends input.",
+  description: "Read the public GameStream serverinfo response to check host reachability. Public state and currentGame cannot confirm that a stream is free. This never launches an app, pairs, or sends input.",
   inputSchema: { host: z.string().min(1).describe("Host name or address, optionally with a GameStream HTTP port.") },
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, safe(async ({ host: hostInput }) => {
@@ -210,7 +213,7 @@ server.registerTool("host_status", {
     state: info.state,
     currentGame: info.currentGame,
     codecModeSupport: info.codecModeSupport,
-    note: "PairStatus is only meaningful when the request presents a paired client identity; this read-only check does not.",
+    note: "This public check cannot verify pairing or stream occupancy. Apollo may report a free state and currentGame 0 while another client is connected. Session launch checks authenticated host status.",
   };
 }));
 
@@ -345,6 +348,7 @@ server.registerTool("session_preflight", {
 }, safe(async ({ profile_id: profileId, mode, wake_if_offline: wakeIfOffline, wake_timeout_ms: wakeTimeoutMs }) => {
   const profile = await store.find(profileId);
   const reachability = await ensureHostReachable(profile, { wakeIfOffline, wakeTimeoutMs });
+  requireRunning();
   const status = await getAuthenticatedHostStatus(profile);
   return {
     profileId,
@@ -361,6 +365,7 @@ server.registerTool("session_preflight", {
 async function startSession(profileId, { appId, appName, width, height, fps, bitrate, wakeIfOffline, wakeTimeoutMs }) {
   const profile = await store.find(profileId);
   const reachability = await ensureHostReachable(profile, { wakeIfOffline, wakeTimeoutMs });
+  requireRunning();
   const status = await getAuthenticatedHostStatus(profile);
   const access = preflightAccess(status.permission, "computer_use", {
     apolloWebUrl: hostUrls(profile.host).web,
@@ -883,23 +888,30 @@ server.registerTool("session_shortcut", {
 
 server.registerTool("session_stop", {
   title: "Stop a headless Desktop session",
-  description: "Stops the owned local Moonlight transport and checks authenticated host status. hostRelease.status reports released, busy, or unverified. If the host keeps an app open, quit it in your normal Moonlight client when appropriate.",
+  description: "Stops the owned local Moonlight transport and checks authenticated host status. hostRelease.status reports released, busy, or unverified. If the host stays busy, quit the app in your normal Moonlight client only if you recognize it as your own session.",
   inputSchema: { session_id: z.string().min(1) },
   annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
 }, safe(async ({ session_id: sessionId }) => sessions.stop(sessionId)));
 
-const transport = new StdioServerTransport();
-await server.connect(transport);
-console.error(`Moonlight Desktop MCP ${packageInfo.version} started on stdio.`);
-
-let shuttingDown = false;
-async function shutdown(signal) {
+async function shutdown(reason) {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.error(`Moonlight MCP received ${signal}; stopping owned Desktop sessions.`);
-  await sessions.stopAll().catch((error) => console.error("Moonlight MCP cleanup failed:", error));
-  process.exit(0);
+  console.error(`Moonlight MCP received ${reason}; stopping owned Desktop sessions.`);
+  const results = await Promise.allSettled([server.close(), sessions.stopAll()]);
+  const failed = results.some((result) => result.status === "rejected");
+  if (failed) console.error("Moonlight MCP could not complete shutdown.");
+  process.exit(failed ? 1 : 0);
 }
 
-process.once("SIGINT", () => { void shutdown("SIGINT"); });
-process.once("SIGTERM", () => { void shutdown("SIGTERM"); });
+// The SDK transport does not close itself on stdin EOF. A live bridge would
+// otherwise keep this process and the remote session running after disconnect.
+server.server.onclose = () => { void shutdown("transport close"); };
+process.stdin.once("end", () => { void shutdown("stdin EOF"); });
+process.stdin.once("close", () => { void shutdown("stdin close"); });
+process.stdin.on("error", () => { void shutdown("stdin error"); });
+process.stdout.on("error", () => { void shutdown("stdout error"); });
+process.on("SIGINT", () => { void shutdown("SIGINT"); });
+process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
+
+await server.connect(new StdioServerTransport());
+console.error(`Moonlight Desktop MCP ${packageInfo.version} started on stdio.`);

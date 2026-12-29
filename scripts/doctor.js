@@ -10,10 +10,27 @@ function commandVersion(command, args) {
   return (result.stdout || result.stderr).trim().split("\n")[0] || "available";
 }
 
+function bridgeLoads(bridgePath) {
+  // Empty stdin must be rejected before the bridge can contact a host.
+  const result = spawnSync(bridgePath, [], {
+    input: "", encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL",
+  });
+  if (result.error || result.status !== 2) return false;
+  try {
+    const events = result.stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line));
+    return events.some((event) => event?.type === "configuration_error");
+  } catch {
+    return false;
+  }
+}
+
+const strict = process.argv.includes("--strict");
 const major = Number(process.versions.node.split(".")[0]);
 const platformSupported = ["darwin", "linux", "win32"].includes(process.platform);
 const coreDirectory = defaultMoonlightCoreDirectory();
 const bridgePath = defaultBridgePath();
+const bridgeExists = existsSync(bridgePath);
+const loaderFailed = strict && bridgeExists && !bridgeLoads(bridgePath);
 const report = {
   name: packageInfo.name,
   version: packageInfo.version,
@@ -26,7 +43,7 @@ const report = {
   moonlightCoreDirectory: coreDirectory,
   moonlightCoreReady: existsSync(`${coreDirectory}/CMakeLists.txt`),
   nativeBridgePath: bridgePath,
-  nativeBridgeReady: existsSync(bridgePath),
+  nativeBridgeReady: bridgeExists && !loaderFailed,
   dependencies: {
     git: commandVersion("git", ["--version"]),
     cmake: commandVersion("cmake", ["--version"]),
@@ -41,10 +58,12 @@ if (process.argv.includes("--json")) {
   console.log(`Platform: ${report.platform}/${report.architecture} | Node: ${report.node} (${report.nodeSupported ? "supported" : "Node 20+ required"})`);
   console.log(`Data: ${report.dataDirectory}`);
   console.log(`Moonlight core: ${report.moonlightCoreReady ? "ready" : "missing"} (${report.moonlightCoreDirectory})`);
-  console.log(`Native bridge: ${report.nativeBridgeReady ? "ready" : "missing"} (${report.nativeBridgePath})`);
+  const bridgeStatus = loaderFailed ? "loader check failed" : report.nativeBridgeReady ? "ready" : "missing";
+  console.log(`Native bridge: ${bridgeStatus} (${report.nativeBridgePath})`);
   console.log(`Tools: git ${report.dependencies.git ?? "missing"}; cmake ${report.dependencies.cmake ?? "missing"}`);
   if (!report.moonlightCoreReady) console.log("Next: npm run setup:native");
   else if (!report.nativeBridgeReady) console.log("Next: npm run build:native");
 }
 
-if (process.argv.includes("--strict") && !report.readyForDesktop) process.exitCode = 1;
+if (loaderFailed) console.error("The native bridge failed its startup check. Check executable permissions and required libraries, then rebuild.");
+if (strict && !report.readyForDesktop) process.exitCode = 1;

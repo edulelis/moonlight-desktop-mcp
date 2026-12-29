@@ -21,14 +21,15 @@ Apollo responds and to see its reported web URL.
 ## Pair a host
 
 1. Call `pairing_begin` with `host: "HOST:47989"`. It returns a four-digit PIN,
-   a `pairing_id`, and the host's Apollo web URL.
+   a `pairingId`, and the host's Apollo web URL.
 2. On the computer from which you can reach that URL, open the returned URL and
    enter the PIN in Apollo. Confirm that the certificate warning, if shown, is
    for the expected host before accepting it.
-3. Call `pairing_status` with the returned `pairing_id` until it reports
-   `paired`. The result contains a local profile ID.
-4. Call `profiles_list` whenever you need to select a paired profile. Its `id`
-   is the `profile_id` for the remaining host and session tools.
+3. Pass `pairingId` as `pairing_id` to `pairing_status`. Keep the MCP process
+   running until pairing succeeds or reports an error. A `paired` result
+   includes the local `profileId`.
+4. To select an existing profile, call `profiles_list`. Use the chosen
+   `profiles[].id` as `profile_id` for the remaining host and session tools.
 
 The PIN and URL let the person running the MCP approve pairing from their own
 machine. No remote Windows agent is added during this process.
@@ -54,9 +55,8 @@ normally”, or “change a visible Windows setting.”
    Desktop channel is ready, select its paired target, and check whether a
    Desktop session or another MCP-owned Moonlight transport is already active,
    stopping, or being prepared. Follow `nextAction` rather than starting
-   another session. Do
-   not fall back to generic GUI computer use: it would control a local
-   controller window instead of the remote Desktop.
+   another session. Generic GUI computer use would control a local window,
+   so keep the task on the dedicated remote Desktop channel.
 2. Call `session_preflight` with the chosen `profile_id` and
    `mode: "computer_use"`. It checks only the permissions required for visual
    computer use. If it reports missing permissions, use its returned Apollo URL
@@ -83,10 +83,10 @@ normally”, or “change a visible Windows setting.”
    `screen_wait_for_text`. Report success only after the rendered Desktop shows
    the expected result.
 7. Call `session_stop` with the same `session_id` when the task is complete,
-   cannot be verified, or becomes ambiguous. Read `hostRelease.status` to
-   check whether the host is free. If the host reports `busy` and leaves your
-   app open, use **Quit Session** in your regular Moonlight client when you
-   want to end the app.
+   cannot be verified, or becomes ambiguous. Check `hostRelease.status`.
+   Only `released` confirms the host was free. If it reports `busy` or
+   `unverified`, follow the [handoff guidance](TROUBLESHOOTING.md#the-host-is-busy-or-still-releasing-an-app).
+   A busy result alone does not tell you who owns the session.
 
 Snapshots and input share one remote-desktop coordinate space. Do not reuse
 coordinates after a window opens, a menu moves, the resolution changes, or the

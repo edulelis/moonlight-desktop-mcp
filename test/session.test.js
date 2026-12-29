@@ -97,8 +97,9 @@ test("labels provider-app sessions without claiming they are Desktop sessions", 
   assert.equal(view.channel.inputTarget, "remote_provider_app");
 });
 
-test("exposes transport occupancy without leaking provider-app details", () => {
-  const occupancy = transportSessionView({
+test("exposes transport occupancy from the session list without leaking provider-app details", () => {
+  const manager = new SessionManager();
+  manager.sessions.set("session-3", {
     id: "session-3",
     profileId: "profile-3",
     profile: {
@@ -118,6 +119,7 @@ test("exposes transport occupancy without leaking provider-app details", () => {
     visualBaselineStable: true,
   });
 
+  const [occupancy] = manager.list().map(transportSessionView);
   assert.deepEqual(occupancy, {
     sessionId: "session-3",
     state: "active",

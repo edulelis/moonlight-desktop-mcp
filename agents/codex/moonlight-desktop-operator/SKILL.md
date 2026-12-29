@@ -45,7 +45,9 @@ by the user or their Moonlight profile; do not guess those network values.
 6. Verify visibly. Use `session_wait_for_change` for material updates and a
    focused region for animated apps. Use `screen_wait_for_text` for visible
    dialogs, menus, and completion notices.
-7. Call `session_stop` after success, failure, or ambiguity.
+7. Call `session_stop` for the session you own after success, failure, or
+   ambiguity. Check `hostRelease.status`. Only `released` confirms the host
+   was free. Report `busy` or `unverified` without claiming release.
 
 ## Boundaries
 
@@ -56,6 +58,6 @@ by the user or their Moonlight profile; do not guess those network values.
   “increase volume” can mean Windows master volume or an app’s own setting.
 - Do not save, submit, delete, purchase, send, expose credentials, or finalize
   another consequential action without user authorization.
-- If Apollo reports another stream owns the channel, report that exact
-  condition and stop.
+- If the host is busy or still releasing an app, report it and stop. A busy
+  result does not establish ownership. Never cancel another client's session.
 - Do not claim success before an appropriate visible check confirms it.

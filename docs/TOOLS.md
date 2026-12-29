@@ -27,7 +27,7 @@ marked read-only never launch an app or send remote input.
 | `session_status` | Local transport/frame state and capture/PNG timing and cache counters. |
 | `session_stop` | Stop the owned native transport and check whether the host released the app. |
 
-`profiles_list[].id` is the `profile_id` for these tools. `session_start` and
+Use `profiles[].id` from `profiles_list` as `profile_id`. `session_start` and
 `provider_app_start` return a `sessionId`; use it as `session_id` for capture,
 input, status, and stop tools. If Wake-on-LAN is configured, normal preflight
 and start calls send magic packets only when the Apollo host does not answer.
