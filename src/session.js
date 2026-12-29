@@ -860,7 +860,9 @@ export class SessionManager extends EventEmitter {
   }
 
   async verifyHostRelease(profile) {
-    const signal = AbortSignal.timeout(this.releaseTimeoutMs);
+    const controller = new AbortController();
+    const { signal } = controller;
+    const deadline = setTimeout(() => controller.abort(), this.releaseTimeoutMs);
     let lastStatus;
     try {
       while (!signal.aborted) {
@@ -872,6 +874,8 @@ export class SessionManager extends EventEmitter {
       }
     } catch {
       if (!signal.aborted) return { status: "unverified" };
+    } finally {
+      clearTimeout(deadline);
     }
     return lastStatus ? { status: "busy", currentGame: lastStatus.currentGame } : { status: "unverified" };
   }
