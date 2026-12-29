@@ -25,7 +25,7 @@ marked read-only never launch an app or send remote input.
 | `session_start` | Start a new virtual Desktop session. Normal computer-use entry point. |
 | `provider_app_start` | Start an explicit Apollo provider app; not the normal Desktop path. |
 | `session_status` | Local transport/frame state and capture/PNG timing and cache counters. |
-| `session_stop` | Stop only the session owned by this MCP process. |
+| `session_stop` | Stop the owned native transport and check whether the host released the app. |
 
 `profiles_list[].id` is the `profile_id` for these tools. `session_start` and
 `provider_app_start` return a `sessionId`; use it as `session_id` for capture,
@@ -40,6 +40,13 @@ while this MCP is checking and reserving the Moonlight transport; it has no
 session ID yet, so wait for `session_start` to return or fail before retrying.
 If `activeSessions` already contains a Desktop session, capture that session as
 the source of truth and still do not start another one.
+
+After `session_stop`, `state: "ended"` describes the local transport.
+The separate `hostRelease.status` describes the authenticated host check.
+
+- `released` means the host reported that it is free.
+- `busy` means the host still reported a running app or a busy state.
+- `unverified` means the MCP could not confirm the host state.
 
 ## Visual observation
 

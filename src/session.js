@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { promises as fs } from "node:fs";
 import { spawn } from "node:child_process";
 import path from "node:path";
@@ -11,7 +12,7 @@ const TERMINAL_EVENTS = ["stage_failed", "connection_error", "bridge_error", "te
 const MAX_SNAPSHOT_BYTES = 96 * 1024 * 1024;
 
 import { getServerInfo } from "./host.js";
-import { cancelApp, launchApp, listApps } from "./pairing.js";
+import { getAuthenticatedHostStatus, launchApp } from "./pairing.js";
 import { applicationDataDirectory, defaultBridgePath } from "./paths.js";
 import { cropRgb, diffRgb } from "./vision.js";
 import { imageWorkQueue } from "./image-work.js";
@@ -126,6 +127,7 @@ export function sessionView(session) {
     frameSequence: session.frameSequence,
     frameCapturedAt: session.frameCapturedAt,
     lastEvent: session.lastEvent,
+    hostRelease: session.hostRelease,
     visualBaselineStable: session.visualBaselineStable,
     capturePerformance: session.capturePerformance ? { ...session.capturePerformance } : undefined,
   };
@@ -142,8 +144,29 @@ function isTransientCaptureStartError(error) {
   return error instanceof Error && /failed to initialize video capture\/encoding/i.test(error.message);
 }
 
-function delay(milliseconds) {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+function hasAuthenticatedHostState(status) {
+  return status.pairStatus === true && Number.isSafeInteger(status.currentGame) && status.currentGame >= 0 &&
+    status.currentGameUuid !== null && ["SUNSHINE_SERVER_FREE", "SUNSHINE_SERVER_BUSY"].includes(status.state);
+}
+
+function hostIsFree(status) {
+  // Apollo can mask the numeric ID of its input-only app. A nonempty app UUID
+  // also means Apollo has not finished clearing the running app.
+  return status.state === "SUNSHINE_SERVER_FREE" && status.currentGame === 0 && !status.currentGameUuid;
+}
+
+function bridgeRunning(child) {
+  return Boolean(child?.pid && child.exitCode === null && child.signalCode == null);
+}
+
+async function waitForBridgeExit(child, timeoutMs) {
+  if (!bridgeRunning(child)) return true;
+  try {
+    await once(child, "exit", { signal: AbortSignal.timeout(timeoutMs) });
+  } catch (error) {
+    if (error.name !== "AbortError") throw error;
+  }
+  return !bridgeRunning(child);
 }
 
 function crcTable() {
@@ -284,10 +307,21 @@ export function isNearlyBlackFrame({ pixels }) {
 }
 
 export class SessionManager extends EventEmitter {
-  constructor({ bridgePath = defaultBridgePath(), rootDirectory = sessionRoot } = {}) {
+  constructor({
+    bridgePath = defaultBridgePath(),
+    rootDirectory = sessionRoot,
+    readServerInfo = getServerInfo,
+    readHostStatus = getAuthenticatedHostStatus,
+    launchRemoteApp = launchApp,
+    releaseTimeoutMs = 3_000,
+  } = {}) {
     super();
     this.bridgePath = bridgePath;
     this.rootDirectory = rootDirectory;
+    this.readServerInfo = readServerInfo;
+    this.readHostStatus = readHostStatus;
+    this.launchRemoteApp = launchRemoteApp;
+    this.releaseTimeoutMs = releaseTimeoutMs;
     this.sessions = new Map();
     this.startReservation = null;
   }
@@ -323,16 +357,8 @@ export class SessionManager extends EventEmitter {
 
     try {
       await fs.access(this.bridgePath);
-      const serverInfo = await getServerInfo(profile.host);
-      if (serverInfo.currentGame !== 0) {
-        let appName;
-        try {
-          appName = (await listApps(profile)).find((app) => app.id === serverInfo.currentGame)?.name;
-        } catch {
-          // The channel warning remains useful even if app discovery is unavailable.
-        }
-        throw new Error(`Moonlight streaming channel is already in use by ${appName ?? `app ID ${serverInfo.currentGame}`}. This MCP will not take over an existing session; attach/recovery support is not implemented yet.`);
-      }
+      const serverInfo = await this.readServerInfo(profile.host);
+      await this.assertHostFree(profile);
 
       const id = randomBytes(12).toString("hex");
       const directory = path.join(this.rootDirectory, id);
@@ -362,7 +388,8 @@ export class SessionManager extends EventEmitter {
         lastEvent: appId === DESKTOP_APP_ID ? "launching_desktop" : "launching_provider_app",
         waiters: [],
         child: null,
-        launched: false,
+        launchAttempted: false,
+        launchPromise: null,
         stopping: false,
         stopPromise: null,
         unexpectedCleanupPromise: null,
@@ -379,26 +406,14 @@ export class SessionManager extends EventEmitter {
       this.sessions.set(id, session);
 
       try {
-        let launch;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            launch = await launchApp(profile, { appId, width, height, fps, inputKey, inputIv });
-            break;
-          } catch (error) {
-            if (!isTransientCaptureStartError(error) || attempt === 2) throw error;
-            // Apollo can report this briefly after a prior stream ends while its
-            // capture pipeline is still being released. The channel remains
-            // free, so retrying this one host response is safe and useful.
-            session.lastEvent = `retrying_video_capture_${attempt + 1}`;
-            await delay(750 * (attempt + 1));
-          }
-        }
-        session.launched = true;
+        session.launchPromise = this.launchWhenFree(session, { appId, width, height, fps, inputKey, inputIv });
+        const launch = await session.launchPromise;
+        if (session.stopping) throw new Error("Moonlight transport stopped before it connected.");
         session.state = "starting";
         session.lastEvent = "starting_native_transport";
         await this.startBridge(session, { serverInfo, rtspSessionUrl: launch.rtspSessionUrl, inputKey, inputIv });
-        await this.waitFor(session, (event) => event.type === "connected" || event.type === "stage_failed" || event.type === "connection_error" || event.type === "exit", 25_000);
-        if (session.state !== "active") throw new Error(`Moonlight transport did not connect (${session.lastEvent}).`);
+        await this.waitFor(session, (event) => event.type === "connected" || TERMINAL_EVENTS.includes(event.type), 25_000);
+        if (session.stopping || session.state !== "active") throw new Error(`Moonlight transport did not connect (${session.lastEvent}).`);
         // Apollo can publish several transitional frames while its Desktop
         // capture surface comes up. A frame count alone is not reliable, so
         // attempt to establish two consecutive quiet frames before returning;
@@ -406,7 +421,7 @@ export class SessionManager extends EventEmitter {
         await this.waitForVisualBaseline(session);
         return sessionView(session);
       } catch (error) {
-        await this.stop(id, { cancelRemote: true, keepRecord: true }).catch(() => {});
+        await this.stop(id, { keepRecord: true }).catch(() => {});
         throw error;
       } finally {
         inputKey.fill(0);
@@ -414,6 +429,30 @@ export class SessionManager extends EventEmitter {
       }
     } finally {
       this.startReservation = null;
+    }
+  }
+
+  async assertHostFree(profile) {
+    // Apollo's public serverinfo always says FREE, even with an app running.
+    const host = await this.readHostStatus(profile);
+    if (!hasAuthenticatedHostState(host)) throw new Error("Unable to verify that the Moonlight host is free.");
+    if (!hostIsFree(host)) {
+      throw new Error("The Moonlight streaming channel is already in use or still releasing an app. Wait for the host to become free.");
+    }
+  }
+
+  async launchWhenFree(session, options) {
+    for (let attempt = 0; ; attempt++) {
+      if (attempt > 0 && !session.stopping) await this.assertHostFree(session.profile);
+      if (session.stopping) throw new Error("Moonlight transport stopped before launch.");
+      try {
+        session.launchAttempted = true;
+        return await this.launchRemoteApp(session.profile, options);
+      } catch (error) {
+        if (session.stopping || !isTransientCaptureStartError(error) || attempt === 2) throw error;
+        session.lastEvent = `retrying_video_capture_${attempt + 1}`;
+        await delay(750 * (attempt + 1));
+      }
     }
   }
 
@@ -432,6 +471,9 @@ export class SessionManager extends EventEmitter {
       }
     });
     child.stderr.resume();
+    child.stdin.on("error", (error) => {
+      if (!session.stopping) this.handleBridgeEvent(session, { type: "bridge_error", detail: error.message });
+    });
     child.on("error", (error) => this.handleBridgeEvent(session, { type: "bridge_error", detail: error.message }));
     child.on("exit", (code, signal) => this.handleBridgeEvent(session, { type: "exit", code, signal }));
 
@@ -457,7 +499,7 @@ export class SessionManager extends EventEmitter {
     const wasActive = session.state === "active";
     session.lastNativeEvent = event;
     session.lastEvent = event.type;
-    if (event.type === "connected") session.state = "active";
+    if (event.type === "connected" && !session.stopping) session.state = "active";
     if (event.type === "capabilities") session.captureProtocol = event.captureProtocol;
     if (event.type === "frame") {
       session.frameSequence = event.sequence;
@@ -479,7 +521,7 @@ export class SessionManager extends EventEmitter {
 
   cleanupUnexpected(session, reason) {
     if (session.unexpectedCleanupPromise) return session.unexpectedCleanupPromise;
-    session.unexpectedCleanupPromise = this.stop(session.id, { cancelRemote: true, keepRecord: true })
+    session.unexpectedCleanupPromise = this.stop(session.id, { keepRecord: true })
       .catch(() => {})
       .then(() => {
         session.lastEvent = `ended_after_${reason}`;
@@ -770,36 +812,68 @@ export class SessionManager extends EventEmitter {
     return sessionView(session);
   }
 
-  async stop(sessionId, { cancelRemote = true, keepRecord = false } = {}) {
+  async stop(sessionId, { keepRecord = false } = {}) {
     const session = this.find(sessionId);
     if (session.stopPromise) return session.stopPromise;
-    session.stopPromise = this.stopSession(session, { cancelRemote, keepRecord });
-    return session.stopPromise;
+    session.stopPromise = this.stopSession(session, { keepRecord });
+    try {
+      return await session.stopPromise;
+    } finally {
+      if (session.state !== "ended") session.stopPromise = null;
+    }
   }
 
-  async stopAll({ cancelRemote = true } = {}) {
+  async stopAll() {
     const running = [...this.sessions.values()].filter((session) => session.state !== "ended");
-    await Promise.allSettled(running.map((session) => this.stop(session.id, { cancelRemote, keepRecord: true })));
-    return running.map((session) => sessionView(session));
+    return Promise.all(running.map((session) => this.stop(session.id, { keepRecord: true })));
   }
 
-  async stopSession(session, { cancelRemote, keepRecord }) {
+  async stopSession(session, { keepRecord }) {
     session.stopping = true;
     session.state = "stopping";
-    session.lastEvent = "stopping";
     session.imageAbortController?.abort(new Error(`Session '${session.id}' ended during image processing.`));
     this.handleBridgeEvent(session, { type: "stopping" });
-    let childExit;
-    if (session.child && session.child.exitCode === null) {
-      childExit = new Promise((resolve) => session.child.once("exit", resolve));
+
+    // A /launch response can arrive after stopping starts. Let that request
+    // settle, while start() refuses to start a bridge for a stopping session.
+    await session.launchPromise?.catch(() => {});
+    const child = session.child;
+    if (bridgeRunning(child)) {
+      if (child.stdin?.writable) child.stdin.end("stop\n");
+      if (!await waitForBridgeExit(child, 5_000)) {
+        child.kill("SIGKILL");
+        if (!await waitForBridgeExit(child, 2_000)) {
+          throw new Error("The local Moonlight transport has not exited.");
+        }
+      }
     }
-    if (session.child?.stdin.writable) session.child.stdin.write("stop\n");
-    if (childExit) await Promise.race([childExit, new Promise((resolve) => setTimeout(resolve, 5_000))]);
-    if (session.launched && cancelRemote) await cancelApp(session.profile).catch(() => {});
+
+    // /cancel is host-wide. Apollo can already quit the app on disconnect, and
+    // a redundant cancel can restart its display restoration after cleanup.
+    if (session.launchAttempted) {
+      session.hostRelease = await this.verifyHostRelease(session.profile);
+    }
     session.state = "ended";
     session.encodedFrame = null;
     if (!keepRecord) this.sessions.delete(session.id);
     return sessionView(session);
+  }
+
+  async verifyHostRelease(profile) {
+    const signal = AbortSignal.timeout(this.releaseTimeoutMs);
+    let lastStatus;
+    try {
+      while (!signal.aborted) {
+        const host = await this.readHostStatus(profile, { signal }).catch(() => null);
+        if (signal.aborted) break;
+        lastStatus = host && hasAuthenticatedHostState(host) ? host : null;
+        if (lastStatus && hostIsFree(lastStatus)) return { status: "released", currentGame: 0 };
+        await delay(100, undefined, { signal });
+      }
+    } catch {
+      if (!signal.aborted) return { status: "unverified" };
+    }
+    return lastStatus ? { status: "busy", currentGame: lastStatus.currentGame } : { status: "unverified" };
   }
 }
 

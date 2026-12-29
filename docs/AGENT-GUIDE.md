@@ -76,8 +76,10 @@ the Apollo web URL. Do not ask for unrelated permissions, attempt to change
 them programmatically, or continue visual input when keyboard/mouse permission
 is absent.
 
-If the server reports that the streaming channel is already in use, report the
-condition and stop. That channel belongs to another client session.
+If the server reports that an app is open or still being released, report the
+condition and wait for the host to become free. After `session_stop`, use
+`hostRelease.status` to distinguish confirmed release from an app the host
+still reports open or cleanup the MCP could not verify.
 
 ## Authorization boundaries
 

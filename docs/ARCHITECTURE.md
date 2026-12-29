@@ -94,11 +94,14 @@ what the user's request means and asks when the target materially changes.
   sends its UDP magic packet from the controlling machine before a configured
   offline preflight or session start; it still waits for Apollo to become
   reachable before attempting GameStream launch.
-- Before launch, the MCP checks `currentGame`. An existing stream produces a
-  clear error and is never taken over or cancelled.
-- Session cleanup cancels only the Desktop app launched by the owning MCP
-  process. SIGINT, SIGTERM, and unexpected bridge termination use the same
-  cleanup path.
+- The MCP requires a fresh authenticated idle response before launch and
+  before each retry after a capture initialization failure.
+- Session cleanup closes the owning process's native Moonlight transport,
+  then checks authenticated host status with a bounded wait. SIGINT, SIGTERM,
+  and unexpected bridge termination use the same cleanup path. Closing only
+  the owned transport avoids the consequences of a host-wide GameStream
+  `/cancel`, which can interrupt other clients and trigger redundant display
+  restoration.
 - Private key material and input session keys never appear in tool responses,
   log messages, or command-line arguments.
 

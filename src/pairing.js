@@ -66,7 +66,7 @@ async function gameStreamHttp(host, command, params, timeoutMs, signal) {
   return parseGameStreamXml(xml);
 }
 
-function gameStreamHttps(host, command, params, identity, serverCertificate, timeoutMs = REQUEST_TIMEOUT_MS) {
+function gameStreamHttps(host, command, params, identity, serverCertificate, timeoutMs = REQUEST_TIMEOUT_MS, signal) {
   const { https: baseUrl } = hostUrls(host);
   const url = new URL(`${baseUrl}/${command}`);
   url.search = gameStreamQuery(params);
@@ -90,11 +90,16 @@ function gameStreamHttps(host, command, params, identity, serverCertificate, tim
       // between sensitive GameStream control requests.
       agent: false,
       timeout: timeoutMs,
+      signal,
       headers: { Connection: "close" },
     }, (response) => {
       let body = "";
       response.setEncoding("utf8");
       response.on("data", (chunk) => { body += chunk; });
+      response.once("error", reject);
+      response.once("close", () => {
+        if (!response.complete) reject(new Error(`${command} response closed before completion.`));
+      });
       response.on("end", () => {
         try {
           if ((response.statusCode ?? 500) >= 400) {
@@ -307,7 +312,7 @@ function pairedIdentity(profile) {
   };
 }
 
-// The HTTPS launch/cancel requests are the GameStream control plane. The
+// The HTTPS launch request is part of the GameStream control plane. The
 // resulting RTSP URL and one-time remote-input key are consumed only by the
 // local native Moonlight bridge; neither is persisted or returned by an MCP
 // tool result.
@@ -327,41 +332,26 @@ export async function launchApp(profile, { appId, width, height, fps, inputKey, 
     gcmap: 0,
     gcpersist: 1,
     corever: 1,
-  }, pairedIdentity(profile), profile.serverCertificate, 60_000);
+  }, pairedIdentity(profile), profile.serverCertificate, 60_000, AbortSignal.timeout(60_000));
 
   return { rtspSessionUrl: readText(root.sessionUrl0) };
 }
 
-export async function cancelApp(profile) {
-  let lastError;
-  // Apollo can close its HTTPS socket immediately after accepting a cancel
-  // request. Retrying only this idempotent operation makes cleanup reliable
-  // without risking a second app launch.
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      await gameStreamHttps(profile.host, "cancel", {
-        uniqueid: profile.clientId,
-      }, pairedIdentity(profile), profile.serverCertificate, 30_000);
-      return;
-    } catch (error) {
-      lastError = error;
-      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
-    }
-  }
-  throw lastError;
-}
-
-export async function getAuthenticatedHostStatus(profile) {
+export async function getAuthenticatedHostStatus(profile, { signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS) } = {}) {
   const root = await gameStreamHttps(profile.host, "serverinfo", {
     uniqueid: profile.clientId,
     uuid: randomBytes(16).toString("hex"),
-  }, pairedIdentity(profile), profile.serverCertificate);
+  }, pairedIdentity(profile), profile.serverCertificate, REQUEST_TIMEOUT_MS, signal);
+  const currentGame = readText(root.currentgame);
+  const gameId = /^\d+$/.test(currentGame) ? Number(currentGame) : NaN;
+  const appUuid = root.currentgameuuid ?? "";
 
   return {
     hostname: readText(root.hostname),
     permission: Number(readText(root.Permission)) || 0,
     pairStatus: readText(root.PairStatus) === "1",
     state: readText(root.state),
-    currentGame: Number(readText(root.currentgame)) || 0,
+    currentGame: Number.isSafeInteger(gameId) ? gameId : null,
+    currentGameUuid: typeof appUuid === "string" ? appUuid : null,
   };
 }

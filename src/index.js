@@ -883,7 +883,7 @@ server.registerTool("session_shortcut", {
 
 server.registerTool("session_stop", {
   title: "Stop a headless Desktop session",
-  description: "Stops the local Moonlight transport and asks Apollo to cancel the Desktop app launched by this MCP session. It does not affect unrelated existing sessions, which this prototype never takes over.",
+  description: "Stops the owned local Moonlight transport and checks authenticated host status. hostRelease.status reports released, busy, or unverified. If the host keeps an app open, quit it in your normal Moonlight client when appropriate.",
   inputSchema: { session_id: z.string().min(1) },
   annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
 }, safe(async ({ session_id: sessionId }) => sessions.stop(sessionId)));

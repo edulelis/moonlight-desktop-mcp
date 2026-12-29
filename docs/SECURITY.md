@@ -30,12 +30,13 @@ or Apollo browser credentials into chat or issue trackers.
 ## Operational protections
 
 - `session_preflight` reports missing permissions rather than elevating them.
-- A detected existing GameStream app blocks new launch; there is no attach or
-  takeover behavior.
+- New launches require authenticated confirmation that the GameStream host
+  is idle.
 - The agent guide requires visible confirmation for consequential actions and
   visual verification for normal actions.
-- `session_stop` only cancels a session this MCP started. It does not stop
-  another Moonlight client’s stream.
+- `session_stop` disconnects only the owning MCP process's native transport
+  and checks whether the host released the app. The host-wide GameStream
+  `/cancel` can affect other clients.
 
 ## Recommended practice
 

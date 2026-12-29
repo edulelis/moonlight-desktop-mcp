@@ -83,7 +83,10 @@ normally”, or “change a visible Windows setting.”
    `screen_wait_for_text`. Report success only after the rendered Desktop shows
    the expected result.
 7. Call `session_stop` with the same `session_id` when the task is complete,
-   cannot be verified, or becomes ambiguous.
+   cannot be verified, or becomes ambiguous. Read `hostRelease.status` to
+   check whether the host is free. If the host reports `busy` and leaves your
+   app open, use **Quit Session** in your regular Moonlight client when you
+   want to end the app.
 
 Snapshots and input share one remote-desktop coordinate space. Do not reuse
 coordinates after a window opens, a menu moves, the resolution changes, or the
